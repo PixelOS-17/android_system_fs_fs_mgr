@@ -57,9 +57,14 @@
 #include <libsnapshot/mock_device_info.h>
 #include <libsnapshot/mock_snapshot.h>
 
+#if defined(LIBSNAPSHOT_TEST_VAB_LEGACY)
+#define DEFAULT_MODE "vab-legacy"
+#else
 #define DEFAULT_MODE ""
+#endif
 
-DEFINE_string(force_mode, DEFAULT_MODE, "Force testing alternate testing mode (unused).");
+DEFINE_string(force_mode, DEFAULT_MODE,
+              "Force testing older modes (vab-legacy) ignoring device config.");
 DEFINE_string(force_iouring_disable, "",
               "Force testing mode (iouring_disabled) - disable io_uring");
 DEFINE_string(force_ublk_mode, "auto", "Force ublk for testing: enabled, disabled, or auto.");
@@ -135,8 +140,13 @@ class SnapshotTest : public ::testing::Test {
         }
 
         SKIP_IF_NON_VIRTUAL_AB();
+        SKIP_IF_VENDOR_ON_ANDROID_S();
 
         SetupProperties();
+        if (!DeviceSupportsMode()) {
+            GTEST_SKIP() << "Mode not supported on this device";
+        }
+
         InitializeState();
         CleanupTestArtifacts();
         FormatFakeSuper();
@@ -150,6 +160,11 @@ class SnapshotTest : public ::testing::Test {
         ASSERT_TRUE(android::base::SetProperty("snapuserd.test.io_uring.force_disable", "0"))
                 << "Failed to set property: snapuserd.test.io_uring.disabled";
 
+        if (FLAGS_force_mode == "vab-legacy") {
+            properties["ro.virtual_ab.compression.enabled"] = "false";
+            properties["ro.virtual_ab.userspace.snapshots.enabled"] = "false";
+        }
+
         if (FLAGS_force_iouring_disable == "iouring_disabled") {
             ASSERT_TRUE(android::base::SetProperty("snapuserd.test.io_uring.force_disable", "1"))
                     << "Failed to set property: snapuserd.test.io_uring.disabled";
@@ -158,10 +173,21 @@ class SnapshotTest : public ::testing::Test {
 
         fetcher_ = std::make_shared<SnapshotTestPropertyFetcher>("_a", std::move(properties));
         IPropertyFetcher::OverrideForTesting(fetcher_);
+
+        if (GetLegacyCompressionEnabledProperty() || CanUseUserspaceSnapshots()) {
+            // If we're asked to test the device's actual configuration, then it
+            // may be misconfigured, so check for kernel support as libsnapshot does.
+            if (FLAGS_force_mode.empty()) {
+                snapuserd_required_ = KernelSupportsCompressedSnapshots();
+            } else {
+                snapuserd_required_ = true;
+            }
+        }
     }
 
     void TearDown() override {
         RETURN_IF_NON_VIRTUAL_AB();
+        RETURN_IF_VENDOR_ON_ANDROID_S();
 
         LOG(INFO) << "Tearing down SnapshotTest test: " << test_name_;
 
@@ -174,6 +200,27 @@ class SnapshotTest : public ::testing::Test {
         SnapshotTestPropertyFetcher::TearDown();
 
         LOG(INFO) << "Teardown complete for test: " << test_name_;
+    }
+
+    bool DeviceSupportsMode() {
+        if (FLAGS_force_mode.empty()) {
+            return true;
+        }
+        if (snapuserd_required_ && !KernelSupportsCompressedSnapshots()) {
+            return false;
+        }
+        return true;
+    }
+
+    bool ShouldSkipLegacyMerging() {
+        if (!GetLegacyCompressionEnabledProperty() || !snapuserd_required_) {
+            return false;
+        }
+        int api_level = android::base::GetIntProperty("ro.board.api_level", -1);
+        if (api_level == -1) {
+            api_level = android::base::GetIntProperty("ro.product.first_api_level", -1);
+        }
+        return api_level <= __ANDROID_API_S__;
     }
 
     void InitializeState() {
@@ -234,7 +281,7 @@ class SnapshotTest : public ::testing::Test {
             ASSERT_TRUE(AcquireLock());
 
             auto local_lock = std::move(lock_);
-            ASSERT_TRUE(sm->UnmapSnapshot(local_lock.get(), snapshot));
+            ASSERT_TRUE(sm->UnmapUserspaceSnapshotDevice(local_lock.get(), snapshot));
         }
     }
 
@@ -339,7 +386,22 @@ class SnapshotTest : public ::testing::Test {
         return AssertionSuccess();
     }
 
+    AssertionResult MapUpdateSnapshot(const std::string& name, std::string* path) {
+        TestPartitionOpener opener(fake_super);
+        CreateLogicalPartitionParams params{
+                .block_device = fake_super,
+                .metadata_slot = 1,
+                .partition_name = name,
+                .timeout_ms = 10s,
+                .partition_opener = &opener,
+        };
 
+        auto result = sm->MapUpdateSnapshot(params, path);
+        if (!result) {
+            return AssertionFailure() << "Cannot open snapshot for writing: " << name;
+        }
+        return AssertionSuccess();
+    }
 
     AssertionResult DeleteSnapshotDevice(const std::string& snapshot) {
         AssertionResult res = AssertionSuccess();
@@ -377,6 +439,17 @@ class SnapshotTest : public ::testing::Test {
         if (!sm->CreateCowImage(lock_.get(), name)) {
             return AssertionFailure() << "Cannot create COW image " << name;
         }
+        std::string cow_device;
+        auto map_res = MapCowImage(name, 10s, &cow_device);
+        if (!map_res) {
+            return map_res;
+        }
+        if (!InitializeKernelCow(cow_device)) {
+            return AssertionFailure() << "Cannot zero fill " << cow_device;
+        }
+        if (!sm->UnmapCowImage(name)) {
+            return AssertionFailure() << "Cannot unmap " << name << " after zero filling it";
+        }
         return AssertionSuccess();
     }
 
@@ -398,10 +471,12 @@ class SnapshotTest : public ::testing::Test {
         DeltaArchiveManifest manifest;
 
         auto dynamic_partition_metadata = manifest.mutable_dynamic_partition_metadata();
-        dynamic_partition_metadata->set_vabc_enabled(true);
+        dynamic_partition_metadata->set_vabc_enabled(snapuserd_required_);
         dynamic_partition_metadata->set_cow_version(android::snapshot::kMaxCowVersion);
-        dynamic_partition_metadata->set_vabc_compression_param(FLAGS_compression_method);
-        dynamic_partition_metadata->set_compression_factor(4096);
+        if (snapuserd_required_) {
+            dynamic_partition_metadata->set_vabc_compression_param(FLAGS_compression_method);
+            dynamic_partition_metadata->set_compression_factor(4096);
+        }
 
         auto group = dynamic_partition_metadata->add_groups();
         group->set_name("group");
@@ -438,6 +513,11 @@ class SnapshotTest : public ::testing::Test {
             auto res = MapUpdateSnapshot("test_partition_b", writer);
             if (!res) {
                 return res;
+            }
+        } else if (!snapuserd_required_) {
+            std::string ignore;
+            if (!MapUpdateSnapshot("test_partition_b", &ignore)) {
+                return AssertionFailure() << "Failed to map test_partition_b";
             }
         }
         if (!AcquireLock()) {
@@ -487,6 +567,7 @@ class SnapshotTest : public ::testing::Test {
     std::unique_ptr<SnapshotManager::LockedFile> lock_;
     android::fiemap::IImageManager* image_manager_ = nullptr;
     std::string fake_super_;
+    bool snapuserd_required_ = false;
     std::string test_name_;
     std::shared_ptr<SnapshotTestPropertyFetcher> fetcher_;
 };
@@ -495,7 +576,12 @@ TEST_F(SnapshotTest, CreateSnapshot) {
     ASSERT_TRUE(AcquireLock());
 
     PartitionCowCreator cow_creator;
-    cow_creator.compression_algorithm = FLAGS_compression_method;
+    cow_creator.using_snapuserd = snapuserd_required_;
+    if (cow_creator.using_snapuserd) {
+        cow_creator.compression_algorithm = FLAGS_compression_method;
+    } else {
+        cow_creator.compression_algorithm = "none";
+    }
 
     static const uint64_t kDeviceSize = 1024 * 1024;
     SnapshotStatus status;
@@ -518,13 +604,40 @@ TEST_F(SnapshotTest, CreateSnapshot) {
         ASSERT_EQ(status.state(), SnapshotState::CREATED);
         ASSERT_EQ(status.device_size(), kDeviceSize);
         ASSERT_EQ(status.snapshot_size(), kDeviceSize);
-        ASSERT_TRUE(status.using_snapuserd());
+        ASSERT_EQ(status.using_snapuserd(), cow_creator.using_snapuserd);
         ASSERT_EQ(status.compression_algorithm(), cow_creator.compression_algorithm);
     }
 
     ASSERT_TRUE(sm->UnmapSnapshot(lock_.get(), "test-snapshot"));
     ASSERT_TRUE(sm->UnmapCowImage("test-snapshot"));
     ASSERT_TRUE(sm->DeleteSnapshot(lock_.get(), "test-snapshot"));
+}
+
+TEST_F(SnapshotTest, MapSnapshot) {
+    ASSERT_TRUE(AcquireLock());
+
+    PartitionCowCreator cow_creator;
+    cow_creator.using_snapuserd = snapuserd_required_;
+
+    static const uint64_t kDeviceSize = 1024 * 1024;
+    SnapshotStatus status;
+    status.set_name("test-snapshot");
+    status.set_device_size(kDeviceSize);
+    status.set_snapshot_size(kDeviceSize);
+    status.set_cow_file_size(kDeviceSize);
+    ASSERT_TRUE(sm->CreateSnapshot(lock_.get(), &cow_creator, &status));
+    ASSERT_TRUE(CreateCowImage("test-snapshot"));
+
+    std::string base_device;
+    ASSERT_TRUE(CreatePartition("base-device", kDeviceSize, &base_device));
+
+    std::string cow_device;
+    ASSERT_TRUE(MapCowImage("test-snapshot", 10s, &cow_device));
+
+    std::string snap_device;
+    ASSERT_TRUE(sm->MapSnapshot(lock_.get(), "test-snapshot", base_device, cow_device, 10s,
+                                &snap_device));
+    ASSERT_TRUE(android::base::StartsWith(snap_device, "/dev/block/dm-"));
 }
 
 TEST_F(SnapshotTest, NoMergeBeforeReboot) {
@@ -565,10 +678,11 @@ TEST_F(SnapshotTest, Merge) {
 
     bool userspace_snapshots = false;
     bool using_ublk = false;
-    {
+    if (snapuserd_required_) {
         std::unique_ptr<ICowWriter> writer;
         ASSERT_TRUE(PrepareOneSnapshot(kDeviceSize, &writer));
 
+        userspace_snapshots = sm->UpdateUsesUserSnapshots(lock_.get());
         using_ublk = sm->UpdateUsesUblk(lock_.get());
 
         // Release the lock.
@@ -577,6 +691,18 @@ TEST_F(SnapshotTest, Merge) {
         ASSERT_TRUE(writer->AddRawBlocks(0, test_string.data(), test_string.size()));
         ASSERT_TRUE(writer->Finalize());
         writer = nullptr;
+    } else {
+        ASSERT_TRUE(PrepareOneSnapshot(kDeviceSize));
+
+        // Release the lock.
+        lock_ = nullptr;
+
+        std::string path;
+        ASSERT_TRUE(dm_.GetDmDevicePathByName("test_partition_b", &path));
+
+        unique_fd fd(open(path.c_str(), O_WRONLY));
+        ASSERT_GE(fd, 0);
+        ASSERT_TRUE(android::base::WriteFully(fd, test_string.data(), test_string.size()));
     }
 
     // Done updating.
@@ -586,6 +712,10 @@ TEST_F(SnapshotTest, Merge) {
 
     test_device->set_slot_suffix("_b");
     ASSERT_TRUE(sm->CreateLogicalAndSnapshotPartitions("super", snapshot_timeout_));
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(sm->InitiateMerge());
 
     // Create stale files in snapshot directory. Merge should skip these files
@@ -602,10 +732,14 @@ TEST_F(SnapshotTest, Merge) {
     // The device should have been switched to a snapshot-merge target.
     DeviceMapper::TargetInfo target;
     ASSERT_TRUE(sm->IsSnapshotDevice("test_partition_b", &target));
-    if (using_ublk) {
-        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "linear");
+    if (userspace_snapshots) {
+        if (using_ublk) {
+            ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "linear");
+        } else {
+            ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "user");
+        }
     } else {
-        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "user");
+        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "snapshot-merge");
     }
 
     // We should not be able to cancel an update now.
@@ -653,20 +787,29 @@ TEST_F(SnapshotTest, FirstStageMountAndMerge) {
 
     ASSERT_TRUE(AcquireLock());
 
+    bool userspace_snapshots = init->UpdateUsesUserSnapshots(lock_.get());
     bool using_ublk = init->UpdateUsesUblk(lock_.get());
 
     // Validate that we have a snapshot device.
     SnapshotStatus status;
     ASSERT_TRUE(init->ReadSnapshotStatus(lock_.get(), "test_partition_b", &status));
     ASSERT_EQ(status.state(), SnapshotState::CREATED);
-    ASSERT_EQ(status.compression_algorithm(), FLAGS_compression_method);
+    if (snapuserd_required_) {
+        ASSERT_EQ(status.compression_algorithm(), FLAGS_compression_method);
+    } else {
+        ASSERT_EQ(status.compression_algorithm(), "");
+    }
 
     DeviceMapper::TargetInfo target;
     ASSERT_TRUE(init->IsSnapshotDevice("test_partition_b", &target));
-    if (using_ublk) {
-        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "linear");
+    if (userspace_snapshots) {
+        if (using_ublk) {
+            ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "linear");
+        } else {
+            ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "user");
+        }
     } else {
-        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "user");
+        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "snapshot");
     }
 }
 
@@ -711,6 +854,10 @@ TEST_F(SnapshotTest, FlashSuperDuringMerge) {
     ASSERT_NE(init, nullptr);
     ASSERT_TRUE(init->NeedSnapshotsInFirstStageMount());
     ASSERT_TRUE(init->CreateLogicalAndSnapshotPartitions("super", snapshot_timeout_));
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(init->InitiateMerge());
 
     // Now, reflash super. Note that we haven't called ProcessUpdateState, so the
@@ -920,6 +1067,7 @@ class SnapshotUpdateTest : public SnapshotTest {
   public:
     void SetUp() override {
         SKIP_IF_NON_VIRTUAL_AB();
+        SKIP_IF_VENDOR_ON_ANDROID_S();
 
         SnapshotTest::SetUp();
         if (!image_manager_) {
@@ -935,10 +1083,12 @@ class SnapshotUpdateTest : public SnapshotTest {
         opener_ = std::make_unique<TestPartitionOpener>(fake_super);
 
         auto dynamic_partition_metadata = manifest_.mutable_dynamic_partition_metadata();
-        dynamic_partition_metadata->set_vabc_enabled(true);
+        dynamic_partition_metadata->set_vabc_enabled(snapuserd_required_);
         dynamic_partition_metadata->set_cow_version(android::snapshot::kMaxCowVersion);
-        dynamic_partition_metadata->set_vabc_compression_param(FLAGS_compression_method);
-        dynamic_partition_metadata->set_compression_factor(4096);
+        if (snapuserd_required_) {
+            dynamic_partition_metadata->set_vabc_compression_param(FLAGS_compression_method);
+            dynamic_partition_metadata->set_compression_factor(4096);
+        }
 
         // Create a fake update package metadata.
         // Not using full name "system", "vendor", "product" because these names collide with the
@@ -1001,6 +1151,7 @@ class SnapshotUpdateTest : public SnapshotTest {
     }
     void TearDown() override {
         RETURN_IF_NON_VIRTUAL_AB();
+        RETURN_IF_VENDOR_ON_ANDROID_S();
 
         LOG(INFO) << "Tearing down SnapshotUpdateTest test: " << test_name_;
 
@@ -1075,8 +1226,13 @@ class SnapshotUpdateTest : public SnapshotTest {
     }
 
     AssertionResult MapOneUpdateSnapshot(const std::string& name) {
-        std::unique_ptr<ICowWriter> writer;
-        return MapUpdateSnapshot(name, &writer);
+        if (snapuserd_required_) {
+            std::unique_ptr<ICowWriter> writer;
+            return MapUpdateSnapshot(name, &writer);
+        } else {
+            std::string path;
+            return MapUpdateSnapshot(name, &path);
+        }
     }
 
     AssertionResult WriteSnapshots() {
@@ -1091,7 +1247,7 @@ class SnapshotUpdateTest : public SnapshotTest {
 
     AssertionResult WriteSnapshotAndHash(PartitionUpdate* partition) {
         std::string name = partition->partition_name() + "_b";
-        {
+        if (snapuserd_required_) {
             std::unique_ptr<ICowWriter> writer;
             auto res = MapUpdateSnapshot(name, &writer);
             if (!res) {
@@ -1102,6 +1258,15 @@ class SnapshotUpdateTest : public SnapshotTest {
             }
             if (!writer->Finalize()) {
                 return AssertionFailure() << "Unable to finalize COW for " << name;
+            }
+        } else {
+            std::string path;
+            auto res = MapUpdateSnapshot(name, &path);
+            if (!res) {
+                return res;
+            }
+            if (!WriteRandomData(path, std::nullopt, &hashes_[name])) {
+                return AssertionFailure() << "Unable to write random data to snapshot " << name;
             }
         }
 
@@ -1299,8 +1464,12 @@ TEST_F(SnapshotUpdateTest, FullUpdateFlow) {
     }
 
     // Initiate the merge and wait for it to be completed.
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(init->InitiateMerge());
-    ASSERT_TRUE(init->AreSnapshotsActive());
+    ASSERT_EQ(init->AreSnapshotsActive(), snapuserd_required_);
     {
         // We should have started in SECOND_PHASE since nothing shrinks.
         ASSERT_TRUE(AcquireLock());
@@ -1327,6 +1496,10 @@ TEST_F(SnapshotUpdateTest, FullUpdateFlow) {
 }
 
 TEST_F(SnapshotUpdateTest, DuplicateOps) {
+    if (!snapuserd_required_) {
+        GTEST_SKIP() << "snapuserd-only test";
+    }
+
     // Execute the update.
     ASSERT_TRUE(sm->BeginUpdate());
     ASSERT_TRUE(sm->CreateUpdateSnapshots(manifest_));
@@ -1358,6 +1531,10 @@ TEST_F(SnapshotUpdateTest, DuplicateOps) {
     ASSERT_TRUE(init->CreateLogicalAndSnapshotPartitions("super", snapshot_timeout_));
 
     // Initiate the merge and wait for it to be completed.
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(init->InitiateMerge());
     ASSERT_EQ(UpdateState::MergeCompleted, init->ProcessUpdateState());
 }
@@ -1365,6 +1542,11 @@ TEST_F(SnapshotUpdateTest, DuplicateOps) {
 // Test that shrinking and growing partitions at the same time is handled
 // correctly in VABC.
 TEST_F(SnapshotUpdateTest, SpaceSwapUpdate) {
+    if (!snapuserd_required_) {
+        // b/179111359
+        GTEST_SKIP() << "Skipping snapuserd test";
+    }
+
     auto old_sys_size = GetSize(sys_);
     auto old_prd_size = GetSize(prd_);
 
@@ -1422,8 +1604,12 @@ TEST_F(SnapshotUpdateTest, SpaceSwapUpdate) {
     }
 
     // Initiate the merge and wait for it to be completed.
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(init->InitiateMerge());
-    ASSERT_EQ(init->AreSnapshotsActive(), true);
+    ASSERT_EQ(init->AreSnapshotsActive(), snapuserd_required_);
     {
         // Check that the merge phase is FIRST_PHASE until at least one call
         // to ProcessUpdateState() occurs.
@@ -1441,6 +1627,7 @@ TEST_F(SnapshotUpdateTest, SpaceSwapUpdate) {
     DeviceMapper::TargetInfo target;
     ASSERT_TRUE(init->IsSnapshotDevice("prd_b", &target));
 
+    bool userspace_snapshots = init->UpdateUsesUserSnapshots();
     bool ublk_snapshots = false;
     {
         ASSERT_TRUE(AcquireLock());
@@ -1448,18 +1635,26 @@ TEST_F(SnapshotUpdateTest, SpaceSwapUpdate) {
         ublk_snapshots = init->UpdateUsesUblk(local_lock.get());
     }
 
-    if (!ublk_snapshots) {
-        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "user");
-        ASSERT_TRUE(init->IsSnapshotDevice("sys_b", &target));
-        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "user");
-        ASSERT_TRUE(init->IsSnapshotDevice("vnd_b", &target));
-        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "user");
+    if (userspace_snapshots) {
+        if (!ublk_snapshots) {
+            ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "user");
+            ASSERT_TRUE(init->IsSnapshotDevice("sys_b", &target));
+            ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "user");
+            ASSERT_TRUE(init->IsSnapshotDevice("vnd_b", &target));
+            ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "user");
+        } else {
+            ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "linear");
+            ASSERT_TRUE(init->IsSnapshotDevice("sys_b", &target));
+            ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "linear");
+            ASSERT_TRUE(init->IsSnapshotDevice("vnd_b", &target));
+            ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "linear");
+        }
     } else {
-        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "linear");
+        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "snapshot-merge");
         ASSERT_TRUE(init->IsSnapshotDevice("sys_b", &target));
-        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "linear");
+        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "snapshot");
         ASSERT_TRUE(init->IsSnapshotDevice("vnd_b", &target));
-        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "linear");
+        ASSERT_EQ(DeviceMapper::GetTargetType(target.spec), "snapshot");
     }
 
     // Complete the merge.
@@ -1484,6 +1679,11 @@ TEST_F(SnapshotUpdateTest, SpaceSwapUpdate) {
 // Test that shrinking and growing partitions at the same time is handled
 // correctly in VABC.
 TEST_F(SnapshotUpdateTest, InterruptMergeDuringPhaseUpdate) {
+    if (!snapuserd_required_) {
+        // b/179111359
+        GTEST_SKIP() << "Skipping snapuserd test";
+    }
+
     auto old_sys_size = GetSize(sys_);
     auto old_prd_size = GetSize(prd_);
 
@@ -1538,8 +1738,12 @@ TEST_F(SnapshotUpdateTest, InterruptMergeDuringPhaseUpdate) {
     }
 
     // Initiate the merge and wait for it to be completed.
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(init->InitiateMerge());
-    ASSERT_EQ(init->AreSnapshotsActive(), true);
+    ASSERT_EQ(init->AreSnapshotsActive(), snapuserd_required_);
     {
         // Check that the merge phase is FIRST_PHASE until at least one call
         // to ProcessUpdateState() occurs.
@@ -1570,7 +1774,7 @@ TEST_F(SnapshotUpdateTest, InterruptMergeDuringPhaseUpdate) {
     auto using_ublk_ = false;
     // Now, forcefully update the snapshot-update status to SECOND PHASE
     // This will not update the snapshot status of sys_b to MERGING
-    {
+    if (init->UpdateUsesUserSnapshots()) {
         ASSERT_TRUE(AcquireLock());
         auto local_lock = std::move(lock_);
         auto status = init->ReadSnapshotUpdateStatus(local_lock.get());
@@ -1782,6 +1986,10 @@ TEST_F(SnapshotUpdateTest, ReclaimCow) {
 
     // Initiate the merge and wait for it to be completed.
     auto new_sm = SnapshotManager::New(new TestDeviceInfo(fake_super, "_b"));
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(new_sm->InitiateMerge());
     ASSERT_EQ(UpdateState::MergeCompleted, new_sm->ProcessUpdateState());
 
@@ -1810,6 +2018,10 @@ TEST_F(SnapshotUpdateTest, ReclaimCow) {
 }
 
 TEST_F(SnapshotUpdateTest, DisableUblkViaManifest) {
+    if (!snapuserd_required_) {
+        // Don't need this in vab_legacy_tests
+        GTEST_SKIP() << "Skipping snapuserd test";
+    }
     ASSERT_TRUE(sm->BeginUpdate());
     manifest_.mutable_dynamic_partition_metadata()->set_disable_ublk(true);
     ASSERT_TRUE(sm->CreateUpdateSnapshots(manifest_));
@@ -1821,8 +2033,75 @@ TEST_F(SnapshotUpdateTest, DisableUblkViaManifest) {
         // verify SnapshotUpdateStatus has ublk disabled
         ASSERT_FALSE(status.ublk_snapshots_enabled());
         // verify SnapshotManager also sees ublk disabled
-        ASSERT_FALSE(sm->UpdateUsesUblk(local_lock.get()));
+        ASSERT_FALSE(sm->UpdateUsesUblk());
     }
+}
+
+TEST_F(SnapshotUpdateTest, RetrofitAfterRegularAb) {
+    constexpr auto kRetrofitGroupSize = kGroupSize / 2;
+
+    // Initialize device-mapper / disk
+    ASSERT_TRUE(UnmapAll());
+    FormatFakeSuper();
+
+    // Setup source partition metadata to have both _a and _b partitions.
+    src_ = MetadataBuilder::New(*opener_, "super", 0);
+    ASSERT_NE(nullptr, src_);
+    for (const auto& suffix : {"_a"s, "_b"s}) {
+        ASSERT_TRUE(src_->AddGroup(group_->name() + suffix, kRetrofitGroupSize));
+        for (const auto& name : {"sys"s, "vnd"s, "prd"s}) {
+            auto partition = src_->AddPartition(name + suffix, group_->name() + suffix, 0);
+            ASSERT_NE(nullptr, partition);
+            ASSERT_TRUE(src_->ResizePartition(partition, 2_MiB));
+        }
+    }
+    auto metadata = src_->Export();
+    ASSERT_NE(nullptr, metadata);
+    ASSERT_TRUE(UpdatePartitionTable(*opener_, "super", *metadata.get(), 0));
+
+    // Flash source partitions
+    std::string path;
+    for (const auto& name : {"sys_a", "vnd_a", "prd_a"}) {
+        ASSERT_TRUE(CreateLogicalPartition(
+                CreateLogicalPartitionParams{
+                        .block_device = fake_super,
+                        .metadata_slot = 0,
+                        .partition_name = name,
+                        .timeout_ms = 1s,
+                        .partition_opener = opener_.get(),
+                },
+                &path));
+        ASSERT_TRUE(WriteRandomData(path));
+        auto hash = GetHash(path);
+        ASSERT_TRUE(hash.has_value());
+        hashes_[name] = *hash;
+    }
+
+    // Setup manifest.
+    group_->set_size(kRetrofitGroupSize);
+    for (auto* partition : {sys_, vnd_, prd_}) {
+        SetSize(partition, 2_MiB);
+    }
+    AddOperationForPartitions();
+
+    ASSERT_TRUE(sm->BeginUpdate());
+    ASSERT_TRUE(sm->CreateUpdateSnapshots(manifest_));
+
+    // Test that COW image should not be created for retrofit devices; super
+    // should be big enough.
+    ASSERT_FALSE(image_manager_->BackingImageExists("sys_b-cow-img"));
+    ASSERT_FALSE(image_manager_->BackingImageExists("vnd_b-cow-img"));
+    ASSERT_FALSE(image_manager_->BackingImageExists("prd_b-cow-img"));
+
+    // Write some data to target partitions.
+    ASSERT_TRUE(WriteSnapshots());
+
+    // Assert that source partitions aren't affected.
+    for (const auto& name : {"sys_a", "vnd_a", "prd_a"}) {
+        ASSERT_TRUE(IsPartitionUnchanged(name));
+    }
+
+    ASSERT_TRUE(sm->FinishedSnapshotWrites(false));
 }
 
 TEST_F(SnapshotUpdateTest, MergeCannotRemoveCow) {
@@ -1869,6 +2148,10 @@ TEST_F(SnapshotUpdateTest, MergeCannotRemoveCow) {
     ASSERT_GE(fd, 0);
 
     // COW cannot be removed due to open fd, so expect a soft failure.
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(init->InitiateMerge());
     ASSERT_EQ(UpdateState::MergeNeedsReboot, init->ProcessUpdateState());
 
@@ -1957,6 +2240,10 @@ TEST_F(SnapshotUpdateTest, MergeInRecovery) {
 
     // Initiate the merge and then immediately stop it to simulate a reboot.
     auto new_sm = SnapshotManager::New(new TestDeviceInfo(fake_super, "_b"));
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(new_sm->InitiateMerge());
     ASSERT_TRUE(UnmapAll());
 
@@ -1989,6 +2276,10 @@ TEST_F(SnapshotUpdateTest, MergeInFastboot) {
 
     // Initiate the merge and then immediately stop it to simulate a reboot.
     auto new_sm = SnapshotManager::New(new TestDeviceInfo(fake_super, "_b"));
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(new_sm->InitiateMerge());
     ASSERT_TRUE(UnmapAll());
 
@@ -2225,7 +2516,8 @@ TEST_F(SnapshotUpdateTest, DataWipeWithStaleSnapshots) {
         ASSERT_TRUE(AcquireLock());
 
         PartitionCowCreator cow_creator = {
-                .compression_algorithm = FLAGS_compression_method,
+                .using_snapuserd = snapuserd_required_,
+                .compression_algorithm = snapuserd_required_ ? FLAGS_compression_method : "",
         };
         SnapshotStatus status;
         status.set_name("sys_a");
@@ -2320,6 +2612,34 @@ TEST_F(SnapshotUpdateTest, Hashtree) {
     ASSERT_TRUE(IsPartitionUnchanged("sys_b"));
 }
 
+// Test for overflow bit after update
+TEST_F(SnapshotUpdateTest, Overflow) {
+    if (snapuserd_required_) {
+        GTEST_SKIP() << "No overflow bit set for snapuserd COWs";
+    }
+
+    const auto actual_write_size = GetSize(sys_);
+    const auto declared_write_size = actual_write_size - 1_MiB;
+
+    AddOperation(sys_, declared_write_size);
+
+    // Execute the update.
+    ASSERT_TRUE(sm->BeginUpdate());
+    ASSERT_TRUE(sm->CreateUpdateSnapshots(manifest_));
+
+    // Map and write some data to target partitions.
+    ASSERT_TRUE(MapUpdateSnapshots({"vnd_b", "prd_b"}));
+    ASSERT_TRUE(WriteSnapshotAndHash(sys_));
+
+    std::vector<android::dm::DeviceMapper::TargetInfo> table;
+    ASSERT_TRUE(DeviceMapper::Instance().GetTableStatus("sys_b", &table));
+    ASSERT_EQ(1u, table.size());
+    EXPECT_TRUE(table[0].IsOverflowSnapshot());
+
+    ASSERT_FALSE(sm->FinishedSnapshotWrites(false))
+            << "FinishedSnapshotWrites should detect overflow of CoW device.";
+}
+
 TEST_F(SnapshotUpdateTest, AddPartition) {
     group_->add_partition_names("dlkm");
 
@@ -2361,8 +2681,10 @@ TEST_F(SnapshotUpdateTest, AddPartition) {
     auto init = NewManagerForFirstStageMount("_b");
     ASSERT_NE(init, nullptr);
 
-    ASSERT_TRUE(init->EnsureSnapuserdConnected());
-    init->set_use_first_stage_snapuserd(true);
+    if (snapuserd_required_) {
+        ASSERT_TRUE(init->EnsureSnapuserdConnected());
+        init->set_use_first_stage_snapuserd(true);
+    }
 
     ASSERT_TRUE(init->NeedSnapshotsInFirstStageMount());
     ASSERT_TRUE(init->CreateLogicalAndSnapshotPartitions("super", snapshot_timeout_));
@@ -2373,12 +2695,23 @@ TEST_F(SnapshotUpdateTest, AddPartition) {
         ASSERT_TRUE(IsPartitionUnchanged(name));
     }
 
-    ASSERT_TRUE(init->PerformInitTransition(SnapshotManager::InitTransition::SECOND_STAGE));
-    for (const auto& name : partitions) {
-        ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete(name + "-init"));
+    if (snapuserd_required_) {
+        bool userspace_snapshots = init->UpdateUsesUserSnapshots();
+        ASSERT_TRUE(init->PerformInitTransition(SnapshotManager::InitTransition::SECOND_STAGE));
+        for (const auto& name : partitions) {
+            if (userspace_snapshots) {
+                ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete(name + "-init"));
+            } else {
+                ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete(name + "-user-cow-init"));
+            }
+        }
     }
 
     // Initiate the merge and wait for it to be completed.
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
     ASSERT_TRUE(init->InitiateMerge());
     ASSERT_EQ(UpdateState::MergeCompleted, init->ProcessUpdateState());
 
@@ -2403,6 +2736,10 @@ class AutoKill final {
 };
 
 TEST_F(SnapshotUpdateTest, DaemonTransition) {
+    if (!snapuserd_required_) {
+        GTEST_SKIP() << "Skipping snapuserd test";
+    }
+
     // Ensure a connection to the second-stage daemon, but use the first-stage
     // code paths thereafter.
     ASSERT_TRUE(sm->EnsureSnapuserdConnected());
@@ -2425,11 +2762,17 @@ TEST_F(SnapshotUpdateTest, DaemonTransition) {
     ASSERT_TRUE(init->NeedSnapshotsInFirstStageMount());
     ASSERT_TRUE(init->CreateLogicalAndSnapshotPartitions("super", snapshot_timeout_));
 
+    bool userspace_snapshots = init->UpdateUsesUserSnapshots();
     bool ublk_snapshots = init->UpdateUsesUblk();
 
-    if (!ublk_snapshots) {
-        ASSERT_EQ(access("/dev/dm-user/sys_b-init", F_OK), 0);
-        ASSERT_EQ(access("/dev/dm-user/sys_b", F_OK), -1);
+    if (userspace_snapshots) {
+        if (!ublk_snapshots) {
+            ASSERT_EQ(access("/dev/dm-user/sys_b-init", F_OK), 0);
+            ASSERT_EQ(access("/dev/dm-user/sys_b", F_OK), -1);
+        }
+    } else {
+        ASSERT_EQ(access("/dev/dm-user/sys_b-user-cow-init", F_OK), 0);
+        ASSERT_EQ(access("/dev/dm-user/sys_b-user-cow", F_OK), -1);
     }
 
     ASSERT_TRUE(init->PerformInitTransition(SnapshotManager::InitTransition::SECOND_STAGE));
@@ -2437,14 +2780,24 @@ TEST_F(SnapshotUpdateTest, DaemonTransition) {
     // :TODO: this is a workaround to ensure the handler list stays empty. We
     // should make this test more like actual init, and spawn two copies of
     // snapuserd, given how many other tests we now have for normal snapuserd.
-    ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete("sys_b-init"));
-    ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete("vnd_b-init"));
-    ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete("prd_b-init"));
+    if (userspace_snapshots) {
+        ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete("sys_b-init"));
+        ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete("vnd_b-init"));
+        ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete("prd_b-init"));
 
-    // The control device should have been renamed.
-    if (!ublk_snapshots) {
-        ASSERT_TRUE(android::fs_mgr::WaitForFileDeleted("/dev/dm-user/sys_b-init", 10s));
-        ASSERT_EQ(access("/dev/dm-user/sys_b", F_OK), 0);
+        // The control device should have been renamed.
+        if (!ublk_snapshots) {
+            ASSERT_TRUE(android::fs_mgr::WaitForFileDeleted("/dev/dm-user/sys_b-init", 10s));
+            ASSERT_EQ(access("/dev/dm-user/sys_b", F_OK), 0);
+        }
+    } else {
+        ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete("sys_b-user-cow-init"));
+        ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete("vnd_b-user-cow-init"));
+        ASSERT_TRUE(init->snapuserd_client()->WaitForDeviceDelete("prd_b-user-cow-init"));
+
+        // The control device should have been renamed.
+        ASSERT_TRUE(android::fs_mgr::WaitForFileDeleted("/dev/dm-user/sys_b-user-cow-init", 10s));
+        ASSERT_EQ(access("/dev/dm-user/sys_b-user-cow", F_OK), 0);
     }
 }
 
@@ -2455,9 +2808,16 @@ TEST_F(SnapshotUpdateTest, MapAllSnapshotsWithoutSlotSwitch) {
     ASSERT_TRUE(sm->BeginUpdate());
     ASSERT_TRUE(sm->CreateUpdateSnapshots(manifest_));
 
+    if (!sm->UpdateUsesUserSnapshots()) {
+        GTEST_SKIP() << "Test does not apply as UserSnapshots aren't enabled.";
+    }
+
     ASSERT_TRUE(WriteSnapshots());
     ASSERT_TRUE(sm->FinishedSnapshotWrites(false));
 
+    if (ShouldSkipLegacyMerging()) {
+        GTEST_SKIP() << "Skipping legacy merge test";
+    }
     // Mark the indicator
     ASSERT_TRUE(sm->BootFromSnapshotsWithoutSlotSwitch());
 
@@ -2526,13 +2886,90 @@ TEST_F(SnapshotUpdateTest, CancelOnTargetSlot) {
             },
             &path));
 
+    bool userspace_snapshots = sm->UpdateUsesUserSnapshots();
+
+    unique_fd fd;
+    if (!userspace_snapshots) {
+        // Hold sys_a open so it can't be unmapped.
+        fd.reset(open(path.c_str(), O_RDONLY));
+    }
+
     // Switch back to "A", make sure we can cancel. Instead of unmapping sys_a
     // we should simply delete the old snapshots.
     test_device->set_slot_suffix("_a");
     ASSERT_TRUE(sm->BeginUpdate());
 }
 
+TEST_F(SnapshotUpdateTest, QueryStatusError) {
+    // Grow all partitions. Set |prd| large enough that |sys| and |vnd|'s COWs
+    // fit in super, but not |prd|.
+    constexpr uint64_t partition_size = 3788_KiB;
+    SetSize(sys_, partition_size);
+
+    AddOperationForPartitions();
+
+    // Execute the update.
+    ASSERT_TRUE(sm->BeginUpdate());
+    ASSERT_TRUE(sm->CreateUpdateSnapshots(manifest_));
+
+    if (sm->UpdateUsesUserSnapshots()) {
+        GTEST_SKIP() << "Test does not apply to userspace snapshots";
+    }
+
+    ASSERT_TRUE(WriteSnapshots());
+    ASSERT_TRUE(sm->FinishedSnapshotWrites(false));
+
+    ASSERT_TRUE(UnmapAll());
+
+    class DmStatusFailure final : public DeviceMapperWrapper {
+      public:
+        bool GetTableStatus(const std::string& name, std::vector<TargetInfo>* table) override {
+            if (!DeviceMapperWrapper::GetTableStatus(name, table)) {
+                return false;
+            }
+            if (name == "sys_b" && !table->empty()) {
+                auto& info = table->at(0);
+                if (DeviceMapper::GetTargetType(info.spec) == "snapshot-merge") {
+                    info.data = "Merge failed";
+                }
+            }
+            return true;
+        }
+    };
+    DmStatusFailure wrapper;
+
+    // After reboot, init does first stage mount.
+    auto info = new TestDeviceInfo(fake_super, "_b");
+    info->set_dm(&wrapper);
+
+    auto init = NewManagerForFirstStageMount(info);
+    ASSERT_NE(init, nullptr);
+
+    ASSERT_TRUE(init->NeedSnapshotsInFirstStageMount());
+    ASSERT_TRUE(init->CreateLogicalAndSnapshotPartitions("super", snapshot_timeout_));
+
+    // Initiate the merge and wait for it to be completed.
+    ASSERT_TRUE(init->InitiateMerge());
+    ASSERT_EQ(UpdateState::MergeFailed, init->ProcessUpdateState());
+
+    if (ShouldSkipLegacyMerging()) {
+        LOG(INFO) << "Skipping legacy merge in test";
+        return;
+    }
+
+    // Simulate a reboot that tries the merge again, with the non-failing dm.
+    ASSERT_TRUE(UnmapAll());
+    init = NewManagerForFirstStageMount("_b");
+    ASSERT_NE(init, nullptr);
+    ASSERT_TRUE(init->CreateLogicalAndSnapshotPartitions("super", snapshot_timeout_));
+    ASSERT_EQ(UpdateState::MergeCompleted, init->ProcessUpdateState());
+}
+
 TEST_F(SnapshotUpdateTest, BadCowVersion) {
+    if (!snapuserd_required_) {
+        GTEST_SKIP() << "VABC only";
+    }
+
     ASSERT_TRUE(sm->BeginUpdate());
 
     auto dynamic_partition_metadata = manifest_.mutable_dynamic_partition_metadata();
@@ -2547,6 +2984,10 @@ TEST_F(SnapshotUpdateTest, BadCowVersion) {
 }
 
 TEST_F(SnapshotUpdateTest, MergeSwitchoverInterrupted) {
+    if (!snapuserd_required_) {
+        GTEST_SKIP() << "VABC only";
+    }
+
     auto old_sys_size = GetSize(sys_);
     auto old_prd_size = GetSize(prd_);
 
@@ -2632,6 +3073,9 @@ TEST_F(SnapshotUpdateTest, MergeInterrupted) {
 }
 
 TEST_F(SnapshotTest, FlagCheck) {
+    if (!snapuserd_required_) {
+        GTEST_SKIP() << "Skipping snapuserd test";
+    }
     ASSERT_TRUE(AcquireLock());
 
     SnapshotUpdateStatus status = sm->ReadSnapshotUpdateStatus(lock_.get());
@@ -2669,6 +3113,9 @@ TEST_F(SnapshotTest, FlagCheck) {
 TEST_F(SnapshotUpdateTest, MergeRespectsSourceUblkDisabled) {
     // This test simulates an OTA from a build that does not have ublk support,
     // to a build that does. The merge should happen over dm-user, not ublk.
+    if (!snapuserd_required_) {
+        GTEST_SKIP() << "Test is for userspace snapshots only";
+    }
     if (android::snapshot::IsUblkEnabled()) {
         GTEST_SKIP() << "Test is for non ublk supporting builds only";
     }
@@ -2694,7 +3141,7 @@ TEST_F(SnapshotUpdateTest, MergeRespectsSourceUblkDisabled) {
         ASSERT_TRUE(AcquireLock());
         auto local_lock = std::move(lock_);
         auto status = sm->ReadSnapshotUpdateStatus(local_lock.get());
-        ASSERT_FALSE(sm->UpdateUsesUblk(local_lock.get()));
+        ASSERT_FALSE(sm->UpdateUsesUblk());
     }
 
     ASSERT_TRUE(WriteSnapshots());
@@ -2836,7 +3283,7 @@ TEST_F(SnapshotUpdateTest, MergeReportWithFailure) {
     ASSERT_TRUE(init->InitiateMerge());
 
     fetcher_->SetProperty("persist.virtual_ab.testing.force_merge_failure",
-        std::to_string((int)MergeFailureCode::ReadStatus));
+                          std::to_string((int)MergeFailureCode::ReadStatus));
     ASSERT_EQ(init->ProcessUpdateState(), UpdateState::MergeFailed);
     fetcher_->SetProperty("persist.virtual_ab.testing.force_merge_failure", "");
 
@@ -3048,6 +3495,7 @@ void SnapshotTestEnvironment::SetUp() {
 
 void SnapshotTestEnvironment::TearDown() {
     RETURN_IF_NON_VIRTUAL_AB();
+    RETURN_IF_VENDOR_ON_ANDROID_S();
 
     if (super_images_ != nullptr) {
         DeleteBackingImage(super_images_.get(), "fake-super");
@@ -3096,11 +3544,18 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     }
 
-    // This is necessary if the configuration we're testing doesn't match the device.
-    android::base::SetProperty("ctl.stop", "snapuserd");
-    android::snapshot::KillSnapuserd();
+    bool vab_legacy = false;
+    if (FLAGS_force_mode == "vab-legacy") {
+        vab_legacy = true;
+    }
 
-    std::unordered_set<std::string> modes = {""};
+    if (!vab_legacy) {
+        // This is necessary if the configuration we're testing doesn't match the device.
+        android::base::SetProperty("ctl.stop", "snapuserd");
+        android::snapshot::KillSnapuserd();
+    }
+
+    std::unordered_set<std::string> modes = {"", "vab-legacy"};
     if (modes.count(FLAGS_force_mode) == 0) {
         std::cerr << "Unexpected force_config argument\n";
         return 1;
@@ -3110,6 +3565,8 @@ int main(int argc, char** argv) {
 
     android::base::SetProperty("snapuserd.test.io_uring.force_disable", "0");
 
-    android::snapshot::KillSnapuserd();
+    if (!vab_legacy) {
+        android::snapshot::KillSnapuserd();
+    }
     return ret;
 }
